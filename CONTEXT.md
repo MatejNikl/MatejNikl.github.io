@@ -142,12 +142,12 @@ The conversion pipeline:
 3. Re-apply sRGB gamma for display.
 
 All pixel processing runs in a WebGL fragment shader (GPU-accelerated). The video
-feed is uploaded as a texture each frame via `gl.texImage2D`. On iOS Safari, where
-direct video-to-texture upload may fail (WebKit bugs #133511, #223294, #230617),
-the code auto-detects the failure and falls back to drawing the video to an
-offscreen 2D canvas first, then uploading that canvas as the texture. This avoids
-the expensive `getImageData`/`putImageData` roundtrip that the pre-WebGL version
-used.
+feed is uploaded as a texture each frame via `gl.texImage2D`, directly from
+the `<video>` element. Older versions detected a failed upload on iOS Safari
+(WebKit bugs #133511, #223294, #230617) and fell back to drawing the video
+into an offscreen 2D canvas first. A debug check on an iPhone 12 (December
+2026) showed the direct upload works on current iOS, so the fallback was
+removed.
 
 A Rec. 601 mode (`0.299 R + 0.587 G + 0.114 B` on gamma-encoded values) is
 selectable under **Settings → Grayscale type** as **Plain B&W** — this is the standard
@@ -306,7 +306,10 @@ Skia's `Compute1DBlurLinearKernel` builds (`W' = Wi + Wj`,
 
 Weights and offsets are baked in JS each frame from the per-level
 `σ_kernel = σ / 2^L`, where the host picks a **downsample level**
-so that `σ_kernel` stays under `sigmaCap = 3 px`. Underlying
+so that `σ_kernel` stays under `sigmaCap = 3 px`, capped at
+`blurMaxLevel = 3` (1/8 resolution). The slider's strongest setting
+(VA 0.05) on a small phone screen is about σ ≈ 19 internal px, which
+needs level 3, so deeper levels are never allocated. Underlying
 Gaussian weights at unit offsets beyond `radius = ceil(3·σ_kernel)`
 from the centre are zeroed (Skia's `SkBlurEngine::SigmaToRadius`
 rule, capturing ~99.7% of a true Gaussian's mass). If both members
@@ -397,10 +400,15 @@ would mangle.
 
 ### Visibility-hidden interaction
 
-`suspend()` (called on `visibilitychange` when the page is hidden) cancels the
-render loop and tears the camera stream down. The freeze state is left as the
-user set it; on `resume()` the next `processFrame()` draws a fresh frame and
-the user can re-freeze if they want.
+`suspend()` (called on `visibilitychange` when the page is hidden, and on
+`pagehide`) cancels the render loop and tears the camera stream down. When the
+page becomes visible again, `resume()` reopens the camera, unless the view is
+frozen: the held frame lives in the video texture, and reopening the camera
+would overwrite it. In that case the camera stays closed until the user taps
+Freeze again, at which point `toggleFreeze()` calls `resume()`.
+
+Any error toast is cleared once the camera is running again (after `start()`,
+`resume()` or a successful camera switch).
 
 ## Camera resolution
 
@@ -410,7 +418,9 @@ never fails — the browser negotiates the closest supported resolution. Without
 these constraints, most mobile browsers default to 640×480.
 
 The canvas is sized to `video.videoWidth` × `video.videoHeight` from the active
-stream; that size is not displayed on the page.
+stream; that size is not displayed on the page. The stream can change size on
+its own (for example when the phone rotates), so the canvas is also resized
+from the video element's `resize` event, not only from the window's.
 
 ## Diagnostics overlay
 
@@ -463,7 +473,7 @@ Format is plain `key=value` separated by `&`, kept short:
 | `b` | Blur                 | `1` / `0`                       |
 | `va`| Visual acuity        | `0.050`–`0.300`, three decimals |
 | `et`| Glare                | `1` / `0`                       |
-| `l` | Locale override      | `auto` / `en` / `cs`            |
+| `l` | Locale override      | `en` / `cs` (omitted when the sender uses the system default) |
 
 Precedence at load is **defaults → localStorage → URL** so a shared
 link wins over the recipient's saved prefs. Settings applied from the
@@ -472,13 +482,16 @@ not touched on load, so closing the link without further interaction
 returns the recipient to their saved view on next visit. Toggling a
 pill afterwards saves the new state as usual.
 
-The **locale** is the deliberate exception: a URL `l=cs` (or `en`,
-`auto`) is written through to `LOCALE_STORAGE_KEY` immediately so the
+The **locale** is the deliberate exception: a URL `l=cs` (or `en`) is
+written through to `LOCALE_STORAGE_KEY` immediately so the
 language dropdown reflects the URL's choice and so subsequent visits
 remember it. Locale is the one setting where mid-session change is
 disruptive (every UI label re-renders), and a recipient who opens a
 Czech link almost certainly wants Czech going forward; if not, they
-can change it back.
+can change it back. A sender on **System default** puts no `l` in the link,
+so the recipient keeps their own choice. Older links that still carry
+`l=auto` are ignored for the same reason (they used to wipe the recipient's
+saved language).
 
 The camera selection is intentionally *not* in the URL: `deviceId` is
 not portable across devices, so encoding it would actively mislead
@@ -515,8 +528,12 @@ The camera selection logic:
 2. Filter to rear-facing cameras using `InputDeviceInfo.getCapabilities().facingMode`
    (returns `["environment"]` for rear cameras). Falls back to label parsing
    (`/back|environment/i`) where the API isn't available.
-3. Sort by camera ID extracted from labels (`/camera\s*(\d+)/i`). On Android,
-   camera 0 is the primary rear camera per camera2 API conventions.
+3. Sort by camera ID extracted from labels (`/\bcamera\d*\s+(\d+)/i`). Android
+   labels look like `camera2 0, facing back`, so the pattern skips the
+   `camera2` API name and takes the number after the space (an earlier
+   `/camera\s*(\d+)/i` read the `2` of `camera2` for every camera, so the sort
+   did nothing). On Android, camera 0 is the primary rear camera per camera2
+   API conventions.
 4. If the initially selected camera isn't the main one (index 0 after sorting),
    auto-switch to it.
 5. When multiple rear cameras are available, **Settings → Camera** shows a
@@ -608,6 +625,13 @@ with `gl.readPixels()` — reading a single pixel keeps the GPU pipeline stall
 negligible (~1–2 ms). Luminance uses photopic weights
 (`0.2126 R + 0.7152 G + 0.0722 B`) since this is metering, not the
 achromatopsia simulation.
+
+> **Tried and reverted: CPU metering.** Drawing the frame into a 32×18 2D
+> canvas and averaging it with `getImageData` gave the same readings with
+> ~70 fewer lines, but on the Samsung S22 the video visibly stuttered a few
+> times a second (every 10th frame, when it metered), while the GPU version
+> is smooth. The readback from a GPU-backed 2D canvas stalls the pipeline;
+> keep metering on the GPU.
 
 **Feedback controller:** A proportional controller in log-space compares the
 measured average brightness against a target (0.35, roughly mid-gray in
