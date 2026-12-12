@@ -121,7 +121,7 @@ simulation.
 
 ### Scotopic adaptation latency — impact ★★ · effort ★
 
-The software auto-exposure now in place (commit `c6df039`) makes this
+The software auto-exposure now in place makes this
 easy: when the measured luminance drops sharply (i.e. moving from a
 bright outdoor scene into a dim room), lengthen `AE_DAMPING` for a
 few seconds so the glare wash-out *lingers* the way real rod
