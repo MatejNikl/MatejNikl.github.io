@@ -36,7 +36,9 @@ Controls are anchored top-right unless noted.
   while preserving glare in bright conditions. Toggles manual exposure mode;
   if the camera exposes `iso` in capabilities, **ISO is fixed at 400** (clamped
   to the hardware min/max) on every `applyConstraints` call — there is no ISO
-  slider.
+  slider. Without manual exposure but with `ImageCapture.takePhoto()` (iOS
+  Safari 18.4+), Glare is still shown and uses **photo glare** instead (see
+  "Photo glare on iOS" below).
 - **Fullscreen**: Shown only when the browser reports the Fullscreen API
   as enabled (`document.fullscreenEnabled || document.webkitFullscreenEnabled`).
   Toggles browser fullscreen mode, hiding the URL bar and system navigation
@@ -445,6 +447,8 @@ What it shows, terse one line each:
 - `glare on/off · ET <µs> · ISO <iso>` — only when the camera supports
   manual exposure. Replaces the role the old Shutter slider used to
   serve (showing the current ET).
+- `glare on/off · photo EV100 <ev> · gain <g>` — photo glare (iOS) instead
+  of the ET line: the last measured scene EV100 and the current shader gain.
 - `lum <measured> target <target>` — only when Glare is on. Lets you
   sanity-check that the AE controller is converging toward the target.
 - `cam <label>` — active camera label. Matters on multi-camera phones
@@ -659,6 +663,49 @@ scenes the controller settles at or near the floor, producing the same
 wash-out as the original fixed-ET approach. The loop only raises ET above the
 floor in dim scenes, preventing underexposure.
 
+## Photo glare on iOS
+
+WebKit implements no exposure constraints (only `whiteBalanceMode`, `torch`,
+`zoom`), and `getSettings()` reports no exposure, so the camera's auto-exposure
+always normalises the picture to mid grey and absolute light level is lost.
+Pixel brightness can't recover it for the same reason.
+
+What iOS Safari (18.4+) does have is `ImageCapture.takePhoto()`. WebKit
+returns AVFoundation's `fileDataRepresentation` JPEG unchanged, so its EXIF
+carries the exposure the camera chose: `ExposureTime`, `FNumber`, `ISO`. That
+gives the scene's absolute exposure value:
+
+```
+EV100 = log2(N² / t) − log2(ISO / 100)
+```
+
+Every `PHOTO_EVERY_MS` (1.5 s) while Glare is on, the live feed is visible
+and the image is not frozen, the app takes a still, reads those three tags
+(`readExif`, ~30 lines) and sets
+
+```
+gain = min(GLARE_MAX_GAIN, 2^max(0, EV100 − GLARE_EV_THRESHOLD))
+```
+
+The shader multiplies linear light by `uGain` and clips at 1 (in LINEARISE,
+or in FINISH when blur is off), so above the threshold the image over-exposes
+like the Android fixed-ET path. Below it the image stays as iOS delivers it.
+The gain eases toward each new reading in log space over ~0.5 s.
+
+`GLARE_EV_THRESHOLD = 7` (≈250 lux scene) gives ~3.5× at 1000 lux (EV ≈ 8.8,
+the Android "overwhelm" point). Not yet checked in daylight.
+
+Measured on iPhone 12 (iOS, Dec 2026) with a standalone test page
+(`tests/exif-ev-test.html`, on branch `claude/project-thread-lbbl2w`): EXIF
+intact, no shutter sound, 0.1–0.8 s per capture, only the very first capture
+stalls the preview (~350 ms); later captures don't. Readings ran from EV ~3
+(dim room at night) to EV ~14 (pointing at a lamp).
+
+If a photo has no exposure EXIF, photo glare switches itself off and the pill
+hides. Rejected alternatives: `<input type=file capture>` (leaves the app for
+the Camera UI each time), post-AE pixel brightness (relative only), manual
+light-level picker, native wrapper app (cost).
+
 ## Known issues
 
 - **Manual exposure (Glare pill) is effectively Android Chrome only.** The
@@ -666,8 +713,8 @@ floor in dim scenes, preventing underexposure.
   are part of the W3C mediacapture-image spec but only implemented in Chrome on
   Android (since Chrome 72). iOS Safari does not support them — all iOS browsers
   use WebKit, which has no `exposureTime` or `iso` implementation. The Glare
-  control stays hidden on iOS because capability detection does not find manual
-  `exposureTime`. There is no web API workaround for manual shutter speed on iOS.
+  control on iOS therefore uses photo glare (see above) instead of manual
+  exposure.
 - iOS Safari (not Chrome) may still show a frozen first frame on initial load.
   Switching cameras via **Settings → Camera** works around this when multiple
   rear cameras exist.
