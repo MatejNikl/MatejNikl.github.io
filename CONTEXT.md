@@ -142,12 +142,12 @@ The conversion pipeline:
 3. Re-apply sRGB gamma for display.
 
 All pixel processing runs in a WebGL fragment shader (GPU-accelerated). The video
-feed is uploaded as a texture each frame via `gl.texImage2D`. On iOS Safari, where
-direct video-to-texture upload may fail (WebKit bugs #133511, #223294, #230617),
-the code auto-detects the failure and falls back to drawing the video to an
-offscreen 2D canvas first, then uploading that canvas as the texture. This avoids
-the expensive `getImageData`/`putImageData` roundtrip that the pre-WebGL version
-used.
+feed is uploaded as a texture each frame via `gl.texImage2D`, directly from
+the `<video>` element. Older versions detected a failed upload on iOS Safari
+(WebKit bugs #133511, #223294, #230617) and fell back to drawing the video
+into an offscreen 2D canvas first. A debug check on an iPhone 12 (December
+2026) showed the direct upload works on current iOS, so the fallback was
+removed.
 
 A Rec. 601 mode (`0.299 R + 0.587 G + 0.114 B` on gamma-encoded values) is
 selectable under **Settings → Grayscale type** as **Plain B&W** — this is the standard
@@ -306,7 +306,10 @@ Skia's `Compute1DBlurLinearKernel` builds (`W' = Wi + Wj`,
 
 Weights and offsets are baked in JS each frame from the per-level
 `σ_kernel = σ / 2^L`, where the host picks a **downsample level**
-so that `σ_kernel` stays under `sigmaCap = 3 px`. Underlying
+so that `σ_kernel` stays under `sigmaCap = 3 px`, capped at
+`blurMaxLevel = 3` (1/8 resolution). The slider's strongest setting
+(VA 0.05) on a small phone screen is about σ ≈ 19 internal px, which
+needs level 3, so deeper levels are never allocated. Underlying
 Gaussian weights at unit offsets beyond `radius = ceil(3·σ_kernel)`
 from the centre are zeroed (Skia's `SkBlurEngine::SigmaToRadius`
 rule, capturing ~99.7% of a true Gaussian's mass). If both members
@@ -622,6 +625,13 @@ with `gl.readPixels()` — reading a single pixel keeps the GPU pipeline stall
 negligible (~1–2 ms). Luminance uses photopic weights
 (`0.2126 R + 0.7152 G + 0.0722 B`) since this is metering, not the
 achromatopsia simulation.
+
+> **Tried and reverted: CPU metering.** Drawing the frame into a 32×18 2D
+> canvas and averaging it with `getImageData` gave the same readings with
+> ~70 fewer lines, but on the Samsung S22 the video visibly stuttered a few
+> times a second (every 10th frame, when it metered), while the GPU version
+> is smooth. The readback from a GPU-backed 2D canvas stalls the pipeline;
+> keep metering on the GPU.
 
 **Feedback controller:** A proportional controller in log-space compares the
 measured average brightness against a target (0.35, roughly mid-gray in

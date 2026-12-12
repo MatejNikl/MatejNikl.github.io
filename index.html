@@ -305,16 +305,8 @@
     </div>
   </div>
   <script>
-    // The varying is declared highp explicitly so it survives the
-    // vertex -> fragment interpolation at full 32-bit precision on
-    // every GPU we care about. GLSL ES 1.00 lets each stage have its
-    // own default precision and lets unqualified varyings take the
-    // fragment side's default; on a Mali / PowerVR / Adreno running
-    // mediump that quantizes vTexCoord to ~10 mantissa bits, which is
-    // fine when vTexCoord lands on integer texel centres but causes
-    // visible banding the moment a shader takes sub-texel deltas
-    // between adjacent fragments. Belt-and-suspenders: declare highp
-    // in both stages.
+    // vTexCoord is highp in both stages: mediump varyings band on
+    // mobile GPUs (see CONTEXT.md, "Precision plumbing").
     const VERT_SRC = `
 attribute vec2 aPos;
 varying highp vec2 vTexCoord;
@@ -323,18 +315,8 @@ void main() {
     gl_Position = vec4(aPos, 0.0, 1.0);
 }`;
 
-    // Fragment shader precision header. The blur shader genuinely
-    // wants highp because its kernel offsets multiply uTexelStep
-    // (small) by uOffsets[i] (small) and add to vTexCoord -- precision
-    // of the result has to survive being used as a texture coordinate.
-    // Prep / downsample are simpler and would get away with mediump,
-    // but using the same header everywhere is one less footgun. On the
-    // (rare) GPU without fragment-shader highp the macro is undefined
-    // so we fall back to mediump and accept whatever artifacts that
-    // brings. Don't bother with getShaderPrecisionFormat: Safari's
-    // implementation has been buggy for years (it returns wrong
-    // numbers regardless of the actual hardware) and the macro is
-    // exactly what the spec gave us to avoid that runtime question.
+    // highp where the GPU has it (the macro, not getShaderPrecisionFormat,
+    // which Safari reports wrongly); otherwise mediump.
     const FRAG_PRECISION = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -342,36 +324,10 @@ precision highp float;
 precision mediump float;
 #endif`;
 
-    // Source-prep shader. One program, three modes selected by uMode:
-    //
-    //   0 LINEARISE   sRGB in, linear out. First step of the blur
-    //                 pipeline -- converts the video frame into
-    //                 linear-light values so the downsample chain and
-    //                 blur kernel can average physical light, which
-    //                 is what glare halos and bright-edge transitions
-    //                 actually look like in the world. Averaging the
-    //                 sRGB-encoded values directly (which is what
-    //                 CSS filter: blur() and most naive shader blurs
-    //                 do) darkens them artificially because sRGB is a
-    //                 perceptual encoding, not a physical-light one.
-    //   1 PASSTHROUGH Identity copy with optional uFlipY. Used
-    //                 between FBOs in the downsample chain.
-    //   2 FINISH      Optional grayscale, sRGB out. Used both as the
-    //                 last step of the blur pipeline (input is
-    //                 linear, set uInputIsLinear=true) and as the
-    //                 sole pass when blur is off (input is sRGB, set
-    //                 uInputIsLinear=false). When grayscale is off
-    //                 and the input is already sRGB, this collapses
-    //                 to a straight texture copy -- so the blur-off
-    //                 grayscale-off path through FINISH is identical
-    //                 to a no-op shader.
-    //
-    // Bilinear MIN_FILTER on FBO textures means PASSTHROUGH writes
-    // double as a clean 2x2 box downsample when the output is
-    // half-size, and that filtering happens in linear space (either
-    // because the FBO storage is sRGB-typed and the hardware decodes
-    // before filtering, or, on the EXT_sRGB fallback, because the
-    // bytes are linear in the first place).
+    // Prep shader, three modes (uMode); see CONTEXT.md "Visual acuity blur":
+    //   LINEARISE   sRGB -> linear, entry of the blur pipeline
+    //   PASSTHROUGH copy; into a half-size FBO it is a 2x2 box downsample
+    //   FINISH      optional grayscale, linear/sRGB in -> sRGB out
     const PREP_MODE_LINEARISE = 0;
     const PREP_MODE_PASSTHROUGH = 1;
     const PREP_MODE_FINISH = 2;
@@ -411,12 +367,8 @@ void main() {
         return;
     }
 
-    // FINISH: optional grayscale, sRGB out. The two grayscale modes
-    // use different reference spaces, intentionally: 'scotopic' is
-    // colorimetric (linear-light Y), 'plain' is the naive Rec. 601
-    // luma on sRGB-encoded values (i.e. Y' rather than Y). We
-    // therefore lazily compute whichever encoding each branch needs
-    // and skip the round trip when uInputIsLinear already matches.
+    // FINISH. Scotopic works on linear light, Plain B&W on sRGB values;
+    // convert only when the input isn't already in the right space.
     if (uGrayscale && uGrayMode == 0) {
         vec3 lin = uInputIsLinear ? c.rgb : srgbToLinear(c.rgb);
         float lum = dot(lin, vec3(0.007, 0.519, 0.474));
@@ -429,14 +381,8 @@ void main() {
     }
 }`;
 
-    // Separable Gaussian blur via bilinear-tap sampling: each
-    // off-centre fetch is a hardware-bilinear sample positioned
-    // between two adjacent unit-pixel offsets, so MAX_BLUR_TAPS_HALF
-    // paired taps reach 2*MAX_BLUR_TAPS_HALF unit pixels from the
-    // centre while costing one texture fetch each. Weights & offsets
-    // for the current sigma are baked per-frame in JS by
-    // `_gaussianWeights`. The full algorithm and the rationale for
-    // the constants are documented in CONTEXT.md.
+    // Separable Gaussian with bilinear taps: each fetch covers two unit
+    // offsets. Weights/offsets come from _gaussianWeights; see CONTEXT.md.
     const MAX_BLUR_TAPS_HALF = 6;
     const BLUR_FRAG_SRC = `${FRAG_PRECISION}
 uniform sampler2D uSrc;
@@ -644,13 +590,10 @@ void main() {
       prepUniforms: null,
       blurProgram: null,
       blurUniforms: null,
-      blurMaxLevel: 4,
+      blurMaxLevel: 3,
       blurSrcFbos: [],
       blurPingFbos: [],
       glTexture: null,
-      texSourceCanvas: null,
-      texSourceCtx: null,
-      useCanvasWorkaround: false,
       _glLifecycleBound: false,
       caps: null,
       supportsET: false,
@@ -696,16 +639,8 @@ void main() {
         if (!gl) return false;
         this.gl = gl;
 
-        // EXT_sRGB lets us allocate the blur FBO chain with sRGB-typed
-        // storage: writes from the shader are auto-encoded to sRGB on
-        // store; reads are auto-decoded to linear on sample. Storage
-        // stays 8-bit but we no longer round linear values into 8-bit
-        // memory, so dark regions don't band. Without the extension we
-        // fall back to RGBA8 storing linear values directly, which is
-        // colorimetrically the same blur but loses 1-2 bits of
-        // resolution in dark gradients. The extension is present on
-        // all modern browsers / GPUs we care about; the fallback is
-        // there for completeness.
+        // EXT_sRGB: blur FBOs store sRGB (less dark banding) while the
+        // shaders read/write linear. Falls back to RGBA8 with linear bytes.
         this.srgbExt = gl.getExtension('EXT_sRGB');
 
         // One full-screen quad shared by every program; bound once and
@@ -755,8 +690,6 @@ void main() {
           this.canvas.addEventListener('webglcontextrestored', () => {
             this.initGL();
             if (this.video.readyState >= 2) {
-              this.resetVideoTextureWorkaround();
-              this.detectTexImageVideoSupport();
               this.updateCanvasSize();
             }
             this.processFrame();
@@ -834,17 +767,8 @@ void main() {
 
       _allocFbo(w, h) {
         const gl = this.gl;
-        // Use sRGB-typed storage when EXT_sRGB is available so the
-        // hardware does sRGB <-> linear conversion at the framebuffer
-        // boundary (write linear from shader, store as sRGB; sample
-        // and get linear back). The shader code is identical either
-        // way -- it always reads/writes linear values -- only the
-        // texture's storage format differs. Per the EXT_sRGB spec,
-        // internalformat must equal format for the sRGB types, and
-        // the bilinear MIN_FILTER / MAG_FILTER then also blends in
-        // linear space (the texels are decoded before filtering),
-        // which is what we want for both the box-filter downsample
-        // and the kernel's bilinear taps.
+        // sRGB-typed storage when available (see initGL); the shaders
+        // always read and write linear values either way.
         const fmt = this.srgbExt ? this.srgbExt.SRGB_ALPHA_EXT : gl.RGBA;
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -905,31 +829,6 @@ void main() {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       },
 
-      resetVideoTextureWorkaround() {
-        this.useCanvasWorkaround = false;
-        this.texSourceCanvas = null;
-        this.texSourceCtx = null;
-      },
-
-      detectTexImageVideoSupport() {
-        const gl = this.gl;
-        try {
-          gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
-          while (gl.getError() !== gl.NO_ERROR) { /* drain stale errors */ }
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
-          if (gl.getError() !== gl.NO_ERROR) {
-            this.useCanvasWorkaround = true;
-          }
-        } catch (e) {
-          this.useCanvasWorkaround = true;
-        }
-        if (this.useCanvasWorkaround) {
-          console.log('Using canvas intermediary for video texture upload');
-          this.texSourceCanvas = document.createElement('canvas');
-          this.texSourceCtx = this.texSourceCanvas.getContext('2d');
-        }
-      },
-
       updateCanvasSize() {
         const vw = this.video.videoWidth;
         const vh = this.video.videoHeight;
@@ -937,10 +836,6 @@ void main() {
         this.canvas.width = vw;
         this.canvas.height = vh;
         if (this.gl) this.gl.viewport(0, 0, vw, vh);
-        if (this.useCanvasWorkaround && this.texSourceCanvas) {
-          this.texSourceCanvas.width = vw;
-          this.texSourceCanvas.height = vh;
-        }
         this.buildBlurFbos(vw, vh);
         this.buildDSChain(vw, vh);
       },
@@ -948,16 +843,11 @@ void main() {
       uploadVideoTexture() {
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
-        if (this.useCanvasWorkaround) {
-          const w = this.video.videoWidth;
-          const h = this.video.videoHeight;
-          this.texSourceCtx.drawImage(this.video, 0, 0, w, h);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.texSourceCanvas);
-        } else {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
-        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
       },
 
+      /** Average brightness of the raw camera frame (0..1) for the Glare
+       *  auto-exposure, computed on the GPU; see CONTEXT.md "Metering". */
       meterLuminance() {
         const gl = this.gl;
         if (!this.dsProgram || !this.dsChain.length) return -1;
@@ -1003,51 +893,12 @@ void main() {
         if (!this.frozen) this.rafId = requestAnimationFrame(() => this.processFrame());
       },
 
-      /** Render the most-recently-uploaded video texture to the screen.
-       *  Pipeline (blur on):
-       *    prep LINEARISE   -> srcFbo[0]   sRGB->linear + flipY, full res
-       *    (downsample N times)            passthrough copy; LINEAR
-       *                                    filter on the source gives a
-       *                                    2x2 box average for free, and
-       *                                    that average is in linear
-       *                                    space (= colorimetrically
-       *                                    correct)
-       *    blur H           -> pingFbo[L]  separable Gaussian (linear)
-       *    blur V           -> srcFbo[L]   overwrites the now-redundant src
-       *    prep FINISH      -> screen      grayscale (in linear space)
-       *                                    and sRGB-encode in one step,
-       *                                    implicitly upsampled by
-       *                                    bilinear MAG_FILTER
-       *
-       *  Design discipline (taken from Skia's GPU blur engine): the
-       *  blur shader is *single-resolution*. Both H and V passes have
-       *  src and dst at the L-level resolution, so vTexCoord lands on
-       *  integer texel centres and we never multiply tiny sub-texel
-       *  deltas by large per-fragment coords. Resolution changes
-       *  happen in separate passthrough passes that have nothing else
-       *  going on. An earlier revision tried to fold the final
-       *  upsample into the V pass; that caused horizontal banding on
-       *  Mali GPUs because cross-resolution sampling exposes mediump
-       *  quantization in the varying interpolation, and is now
-       *  reverted.
-       *
-       *  Linear-light pipeline: the entire blur (downsample chain,
-       *  H+V Gaussian, implicit upsample) operates on linearised
-       *  values, so glare halos and bright-edge transitions average
-       *  the way physical light does -- not the perceptual sRGB
-       *  encoding that CSS filter: blur() and most naive
-       *  implementations average. The LINEARISE -> ... -> FINISH
-       *  bookends are the only sRGB <-> linear flips in software; the
-       *  intermediate FBOs use sRGB-typed storage when EXT_sRGB is
-       *  available so dark-region quantisation isn't visible, and
-       *  fall back to plain RGBA8 (with linear bytes) when it isn't.
-       *
-       *  When blur is off (sigma == 0) the pipeline collapses to a
-       *  single FINISH prep pass on the sRGB video texture straight
-       *  to the default framebuffer -- no FBO chain, no linear/sRGB
-       *  flips for the no-grayscale and plain-grayscale modes, and
-       *  exactly one round trip for scotopic grayscale (which is
-       *  defined in linear-light Y). */
+      /** Draw the current video texture to the screen.
+       *  Blur on:  LINEARISE -> srcFbo[0] -> downsample to level L ->
+       *            blur H -> pingFbo[L] -> blur V -> srcFbo[L] -> FINISH.
+       *  Blur off: one FINISH pass straight from the video texture.
+       *  The blur shader never changes resolution (that caused banding on
+       *  Mali); details and history in CONTEXT.md. */
       renderFrame() {
         const gl = this.gl;
         if (!gl || gl.isContextLost() || !this.prepProgram || !this.blurProgram) return;
@@ -1079,20 +930,8 @@ void main() {
         this._runPrep(target.tex, null, w, h, PREP_MODE_FINISH, false, true);
       },
 
-      /** Choose the smallest downsample level L such that the
-       *  per-level sigma `sigma / 2^L` fits within the kernel's
-       *  effective reach. The bilinear-tap kernel covers +/-12 unit
-       *  pixels (= 2 * MAX_BLUR_TAPS_HALF) per pass, so we cap
-       *  sigma-at-level at 3 -- that keeps the +/-4 sigma window of a
-       *  true Gaussian inside the kernel (~99.99% mass), and bigger
-       *  blurs are handled by halving resolution rather than by
-       *  growing the kernel.
-       *
-       *  blurMaxLevel is the absolute floor on level depth so that
-       *  even very low VA values can't keep halving forever; at level
-       *  N the FBO is 1/2^N of canvas size in each axis, and a deep
-       *  chain makes the final bilinear MAG_FILTER upsample more
-       *  visible. */
+      /** Smallest downsample level L with sigma / 2^L <= 3, so the 13-tap
+       *  kernel stays a true Gaussian; capped at blurMaxLevel. */
       _pickBlurLevel(sigma) {
         const sigmaCap = 3;
         let level = 0;
@@ -1147,30 +986,10 @@ void main() {
         });
       },
 
-      /** Build a normalised Gaussian kernel collapsed onto bilinear
-       *  taps. Returns { weights, offsets } where:
-       *    weights[0]      = centre weight
-       *    weights[1..N]   = paired weight for the k-th bilinear tap
-       *                      (applied to both the + and - direction)
-       *    offsets[0..N-1] = sub-pixel offset of the k-th paired tap
-       *  with N = MAX_BLUR_TAPS_HALF.
-       *
-       *  Pair k (1-indexed) covers the underlying unit-pixel offsets
-       *  (2k-1, 2k); the bilinear sample's offset is the centre of
-       *  mass of the two underlying Gaussian weights, and its weight
-       *  is their sum (Sigg & Hadwiger 2005, also Skia's
-       *  Compute1DBlurLinearKernel). The GPU's hardware bilinear
-       *  filter then blends the two adjacent texels in exactly the
-       *  proportion the unit-spaced Gaussian would have summed them
-       *  at -- one fetch, two taps' worth of mass.
-       *
-       *  Pixels beyond `radius = ceil(3*sigma)` from the centre are
-       *  zeroed -- that's Skia's SkBlurEngine::SigmaToRadius rule and
-       *  it captures ~99.7% of a true Gaussian's mass, plenty for
-       *  visual purposes. If both members of a pair are zeroed the
-       *  paired weight is zero too; the offset then doesn't matter
-       *  (the fetch is multiplied by zero) so we pick the pair's
-       *  nominal centre to keep the value finite. */
+      /** Gaussian weights folded onto bilinear taps (Skia's
+       *  Compute1DBlurLinearKernel): weights[0] is the centre, weights[k]
+       *  and offsets[k-1] the k-th paired tap covering unit offsets
+       *  2k-1 and 2k. Weights beyond ceil(3*sigma) are zero. */
       _gaussianWeights(sigma) {
         const halfPairs = MAX_BLUR_TAPS_HALF;
         const halfTaps = halfPairs * 2;
@@ -1227,8 +1046,6 @@ void main() {
 
       async applyStreamMetadataPipeline() {
         this.updateCanvasSize();
-        this.resetVideoTextureWorkaround();
-        this.detectTexImageVideoSupport();
         this.detectCapabilities();
         if (this.etOn && this.supportsET) await this.applyET();
       },
@@ -1495,14 +1312,8 @@ void main() {
         }
       },
 
-      /** Apply settings encoded in location.hash on top of whatever
-       *  restorePrefs already set. Hash wins over localStorage so a
-       *  shared link reproduces the sender's view even if the recipient
-       *  has different prefs saved. Camera deviceId is intentionally
-       *  excluded (not portable across devices); locale is honored via
-       *  the same localStorage override path the language selector uses
-       *  so subsequent sessions remember it. Each value is validated
-       *  the same way restorePrefs validates the localStorage shape. */
+      /** Apply settings from location.hash on top of restorePrefs (the
+       *  link wins). Camera is never in the URL; see CONTEXT.md. */
       restoreFromURL() {
         const h = parseHashParams();
         if (h.g === '1' || h.g === '0') {
@@ -1646,22 +1457,9 @@ void main() {
         }, 0);
       },
 
-      /** Internal-canvas-pixel sigma for the blur shader, derived from
-       *  the visual-acuity slider.
-       *
-       *  K = 0.3 was originally calibrated against CSS filter: blur(N px)
-       *  -- where N is in CSS-display pixels -- so the natural unit of
-       *  the formula is display pixels:
-       *    sigma_display = (1/VA - 1) * K
-       *  The canvas is laid out at 100vw / 100vh with object-fit: cover,
-       *  so one internal pixel renders as
-       *    s = max(clientW/w, clientH/h)
-       *  display pixels (cover takes the larger ratio so content fills
-       *  the box). The shader operates in internal pixels, so we convert:
-       *    sigma_internal = sigma_display / s
-       *                   = sigma_display * min(w/clientW, h/clientH)
-       *  Without this correction the shader looked ~1.5-2x weaker than
-       *  the CSS reference on typical desktop layouts. */
+      /** Blur sigma in internal canvas pixels for the current VA.
+       *  sigma_display = (1/VA - 1) * 0.3 display pixels, converted via
+       *  the object-fit: cover scale. See CONTEXT.md. */
       getBlurSigma() {
         const K = 0.3;
         const sigmaDisplay = (1 / this.blurVA - 1) * K;
@@ -1777,12 +1575,7 @@ void main() {
       toggleSettings() { this.setSettingsOpen(!this.settingsOpen); },
       closeSettings()  { if (this.settingsOpen) this.setSettingsOpen(false); },
 
-      /** Open or close the about/info modal. On open we remember which
-       *  element launched it so we can return focus there on close
-       *  (matters for keyboard / screen-reader users), and move focus
-       *  into the dialog. On close we cancel any pending share-button
-       *  label revert -- the button's transient "Link copied" label is
-       *  no longer visible so resetting its text immediately is fine. */
+      /** Open/close the About dialog, moving focus in and back out. */
       setInfoOpen(open) {
         this.infoOpen = open;
         this.infoOverlay.hidden = !open;
@@ -1805,13 +1598,8 @@ void main() {
       toggleInfo() { this.setInfoOpen(!this.infoOpen); },
       closeInfo()  { if (this.infoOpen) this.setInfoOpen(false); },
 
-      /** Share the current canonical URL (which already encodes the full
-       *  view via the reproducibility hash). Prefer the Web Share API on
-       *  mobile so the user gets the native share sheet; on desktop fall
-       *  back to clipboard. AbortError from the share sheet is the user
-       *  cancelling and is intentionally swallowed. The button label
-       *  flips to a confirmation for ~1.5 s and then reverts -- a small
-       *  inline affordance instead of a global toast. */
+      /** Share the current URL (it encodes the view): native share
+       *  sheet where available, else copy to clipboard. */
       async shareCurrentView() {
         const t = this.strings;
         const url = location.href;
