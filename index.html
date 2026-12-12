@@ -511,7 +511,7 @@ void main() {
         aboutPillTitle: 'About this simulator',
         aboutClose: 'Close',
         aboutP1: 'Achromatopsia (rod monochromacy) is a rare inherited eye condition affecting roughly 1 in 30,000 people. Affected eyes have no functioning cones \u2014 the retinal cells responsible for color vision and sharp daylight sight \u2014 and rely entirely on rods. The result is total color blindness, reduced visual acuity (typically around 20/200), and strong sensitivity to bright light.',
-        aboutP2: 'This camera-based simulator approximates that experience for sighted viewers. Grayscale removes color the way a rod-only retina would. Blur simulates the reduced acuity \u2014 the Sharpness slider lets you tune how blurry. Glare locks the camera\u2019s exposure high so bright scenes wash out, mimicking how the lack of cone-driven adaptation makes daylight overwhelming.',
+        aboutP2: 'This camera-based simulator approximates that experience for sighted viewers. Grayscale removes color the way a rod-only retina would. Blur simulates the reduced acuity \u2014 the Sharpness slider lets you tune how blurry. Glare stops the camera from darkening the picture in bright light, so bright scenes wash out, mimicking how daylight overwhelms eyes without cone-driven adaptation. It is only available where the browser lets the page control the camera\u2019s exposure (currently Chrome on Android).',
         aboutP3: 'Built by a parent of a young achromat who is too young to describe how he sees the world. The goal is to give family, teachers, and therapists a usable approximation. One thing the simulator deliberately does not show is a shaking image \u2014 achromats have nystagmus (involuntary eye movements), but they don\u2019t perceive the world as moving, because the visual cortex develops alongside the oscillating retinal image. What nystagmus actually contributes is reduced acuity, which the Blur control already simulates. The simulation is otherwise intentionally simple (it does not yet model reduced contrast sensitivity, for instance) and is best treated as a starting point for conversation, not a clinical tool.',
         aboutLearnMore: 'Learn more',
         aboutLink1Url: 'https://rarediseases.info.nih.gov/diseases/15015/achromatopsia',
@@ -555,7 +555,7 @@ void main() {
         aboutPillTitle: 'O tomto simulátoru',
         aboutClose: 'Zavřít',
         aboutP1: 'Achromatopsie (úplná tyčinková monochromacie) je vzácné dědičné onemocnění oka, které se vyskytuje přibližně u 1 z 30 000 lidí. Postižené oči nemají funkční čípky \u2014 buňky sítnice odpovědné za barevné vidění a ostrý zrak za denního světla \u2014 a spoléhají výhradně na tyčinky. Důsledkem je úplná barvoslepost, snížená zraková ostrost (typicky kolem 20/200) a silná citlivost na jasné světlo.',
-        aboutP2: 'Tento simulátor využívá kameru telefonu a přibližuje tuto zkušenost vidoucím. Stupně šedi odstraňují barvu, podobně jako sítnice spoléhající jen na tyčinky. Rozmazání simuluje sníženou ostrost \u2014 posuvník Ostrost umožňuje ji doladit. Oslnění uzamkne expozici kamery na vysokých hodnotách, takže jasné scény vyběleně přesvítí, podobně jako u achromata, kterému chybí adaptace přes čípky.',
+        aboutP2: 'Tento simulátor využívá kameru telefonu a přibližuje tuto zkušenost vidoucím. Stupně šedi odstraňují barvu, podobně jako sítnice spoléhající jen na tyčinky. Rozmazání simuluje sníženou ostrost \u2014 posuvník Ostrost umožňuje ji doladit. Oslnění brání kameře ztmavit obraz při jasném světle, takže jasné scény přesvítí do bíla, podobně jako denní světlo oslňuje oči bez adaptace přes čípky. Je dostupné jen tam, kde prohlížeč dovolí stránce ovládat expozici kamery (zatím Chrome na Androidu).',
         aboutP3: 'Aplikaci vytvořil rodič malého achromata, který je ještě příliš malý na to, aby popsal, jak svět vidí. Cílem je nabídnout rodině, učitelům a terapeutům použitelné přiblížení. Simulátor záměrně neukazuje třesoucí se obraz \u2014 achromati mají nystagmus (mimovolní pohyby očí), ale svět nevnímají jako pohybující se, protože jejich zraková kůra se vyvíjí společně s oscilujícím obrazem na sítnici. Nystagmus se projevuje dalším snížením ostrosti, což již zahrnuje posuvník Ostrost. Simulace je jinak záměrně jednoduchá (zatím například nemodeluje sníženou kontrastní citlivost) a je vhodná spíše jako východisko k rozhovoru, ne jako klinický nástroj.',
         aboutLearnMore: 'Více informací',
         aboutLink1Url: 'https://www.orpha.net/cs/disease/detail/49382',
@@ -1217,6 +1217,7 @@ void main() {
           });
           await this.attachAndPrepareStream(stream);
           await this.enumerateCameras();
+          this.clearError();
           this.processFrame();
           this.acquireWakeLock();
         } catch (err) {
@@ -1294,8 +1295,10 @@ void main() {
         if (!this.cameras.length) this.cameras = allVideo;
 
         this.cameras.sort((a, b) => {
-          const idA = a.label.match(/camera\s*(\d+)/i);
-          const idB = b.label.match(/camera\s*(\d+)/i);
+          // Android labels look like "camera2 0, facing back": skip the
+          // "camera2" API name and take the number after the space.
+          const idA = a.label.match(/\bcamera\d*\s+(\d+)/i);
+          const idB = b.label.match(/\bcamera\d*\s+(\d+)/i);
           return (idA ? +idA[1] : 999) - (idB ? +idB[1] : 999);
         });
 
@@ -1350,6 +1353,7 @@ void main() {
             await this.attachAndPrepareStream(stream);
             this.camSelect.value = this.cameraIndex;
             this.persistPrefs();
+            this.clearError();
             this.processFrame();
             return;
           } catch (err) {
@@ -1525,11 +1529,11 @@ void main() {
         if (h.et === '1' || h.et === '0') {
           this.etOn = h.et === '1';
         }
-        if (h.l === 'auto' || h.l === 'en' || h.l === 'cs') {
-          try {
-            if (h.l === 'auto') localStorage.removeItem(LOCALE_STORAGE_KEY);
-            else localStorage.setItem(LOCALE_STORAGE_KEY, h.l);
-          } catch (e) { /* private mode */ }
+        // Only an explicit language is honoured. Older links carry
+        // l=auto, which used to wipe the recipient's own saved choice.
+        if (h.l === 'en' || h.l === 'cs') {
+          try { localStorage.setItem(LOCALE_STORAGE_KEY, h.l); }
+          catch (e) { /* private mode */ }
         }
       },
 
@@ -1545,7 +1549,8 @@ void main() {
         params.set('b', this.blurOn ? '1' : '0');
         params.set('va', this.blurVA.toFixed(3));
         params.set('et', this.etOn ? '1' : '0');
-        params.set('l', readLocaleOverride() || 'auto');
+        const locale = readLocaleOverride();
+        if (locale) params.set('l', locale);
         const hash = '#' + params.toString();
         if (location.hash === hash) return;
         history.replaceState(null, '', location.pathname + location.search + hash);
@@ -1585,6 +1590,9 @@ void main() {
         this.btnPhoto.classList.toggle('hidden', !this.frozen);
         if (this.frozen) {
           if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
+        } else if (!this.stream) {
+          // The camera was released while frozen (tab hidden); reopen it.
+          this.resume();
         } else {
           this.processFrame();
         }
@@ -1915,6 +1923,13 @@ void main() {
         console.error(fmt);
       },
 
+      clearError() {
+        this._lastErrorKey = null;
+        this._lastErrorParams = null;
+        this.errorDiv.textContent = '';
+        this.errorDiv.style.display = 'none';
+      },
+
       async acquireWakeLock() {
         if (!navigator.wakeLock) return;
         try {
@@ -1960,6 +1975,7 @@ void main() {
             return;
           }
           await this.attachAndPrepareStream(stream);
+          this.clearError();
           this.processFrame();
           this.acquireWakeLock();
         } catch (err) {
@@ -2019,10 +2035,20 @@ void main() {
         if (!sim.rafId) sim.renderFrame();
       }, 100);
     });
-    window.addEventListener('unload', () => sim.suspend());
+    sim.video.addEventListener('resize', () => {
+      const v = sim.video;
+      if (!v.videoWidth || !v.videoHeight) return;
+      if (v.videoWidth === sim.canvas.width && v.videoHeight === sim.canvas.height) return;
+      sim.updateCanvasSize();
+      if (!sim.rafId) sim.renderFrame();
+    });
+    // pagehide instead of unload: browsers are phasing out unload.
+    window.addEventListener('pagehide', () => sim.suspend());
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) sim.suspend();
-      else sim.resume();
+      // While frozen, keep the held frame: re-opening the camera would
+      // overwrite it. The camera reopens when the user unfreezes.
+      else if (!sim.frozen) sim.resume();
     });
 
     sim.start();
