@@ -142,12 +142,12 @@ The conversion pipeline:
 3. Re-apply sRGB gamma for display.
 
 All pixel processing runs in a WebGL fragment shader (GPU-accelerated). The video
-feed is uploaded as a texture each frame via `gl.texImage2D`. On iOS Safari, where
-direct video-to-texture upload may fail (WebKit bugs #133511, #223294, #230617),
-the code auto-detects the failure and falls back to drawing the video to an
-offscreen 2D canvas first, then uploading that canvas as the texture. This avoids
-the expensive `getImageData`/`putImageData` roundtrip that the pre-WebGL version
-used.
+feed is uploaded as a texture each frame via `gl.texImage2D`, directly from
+the `<video>` element. Older versions detected a failed upload on iOS Safari
+(WebKit bugs #133511, #223294, #230617) and fell back to drawing the video
+into an offscreen 2D canvas first. A debug check on an iPhone 12 (December
+2026) showed the direct upload works on current iOS, so the fallback was
+removed.
 
 A Rec. 601 mode (`0.299 R + 0.587 G + 0.114 B` on gamma-encoded values) is
 selectable under **Settings → Grayscale type** as **Plain B&W** — this is the standard
@@ -440,10 +440,6 @@ What it shows, terse one line each:
   blur sigma. Together these explain how aggressively the FBO chain is
   shrinking before the Gaussian, which is the main lever on visible
   upsample-grid artifacts. `blur off` when the toggle is off.
-- `video upload direct` / `via 2D canvas (workaround ACTIVE)` — whether
-  the iOS fallback for uploading video frames to WebGL kicked in (see
-  "Scotopic grayscale conversion"). Used to decide whether that fallback
-  can be removed on current iOS.
 - `fps n.n` — sliding-window FPS measured in `processFrame`. Useful for
   spotting throttling or thermal slowdown during long demos.
 - `glare on/off · ET <µs> · ISO <iso>` — only when the camera supports
@@ -619,19 +615,23 @@ Reading the camera's actual exposure via `getSettings()` is unreliable (see
 "Attempt 2 / Strategy B" above), so the app implements its own auto-exposure
 controller by measuring average frame brightness on the GPU.
 
-**Metering:** Every 10th frame the raw camera frame (before grayscale) is
-drawn into a 32×18 2D canvas, letting the browser do the downscale
-(`imageSmoothingQuality = 'high'`), and the ~600 pixels are averaged in JS
-with `getImageData`. Luminance uses photopic weights
-(`0.2126 R + 0.7152 G + 0.0722 B`) on the sRGB values since this is
-metering, not the achromatopsia simulation. The canvas is not created with
-`willReadFrequently`, so the downscale stays on the GPU and only the tiny
-result is read back.
+**Metering pipeline (GPU-side):** After the main render pass, every 10th frame
+the raw camera texture (before grayscale conversion) is downsampled through a
+chain of framebuffer objects (FBOs). A dedicated GLSL shader averages 16×16
+pixel cells per pass, so a
+1920×1080 frame reaches 1×1 in ~3 passes (`ceil(1920/16) = 120`, then
+`ceil(120/16) = 8`, then `ceil(8/16) = 1`). The final 1×1 pixel is read back
+with `gl.readPixels()` — reading a single pixel keeps the GPU pipeline stall
+negligible (~1–2 ms). Luminance uses photopic weights
+(`0.2126 R + 0.7152 G + 0.0722 B`) since this is metering, not the
+achromatopsia simulation.
 
-An earlier version did this in WebGL: a dedicated shader averaging 16×16
-cells through an FBO chain down to 1×1, then `gl.readPixels()`. It gave
-the same numbers (0.404 vs 0.41 on the same test scene) with about 70 more
-lines of code, so it was replaced.
+> **Tried and reverted: CPU metering.** Drawing the frame into a 32×18 2D
+> canvas and averaging it with `getImageData` gave the same readings with
+> ~70 fewer lines, but on the Samsung S22 the video visibly stuttered a few
+> times a second (every 10th frame, when it metered), while the GPU version
+> is smooth. The readback from a GPU-backed 2D canvas stalls the pipeline;
+> keep metering on the GPU.
 
 **Feedback controller:** A proportional controller in log-space compares the
 measured average brightness against a target (0.35, roughly mid-gray in

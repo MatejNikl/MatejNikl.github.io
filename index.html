@@ -401,6 +401,28 @@ void main() {
     gl_FragColor = sum;
 }`;
 
+    const DS_FRAG_SRC = `${FRAG_PRECISION}
+uniform sampler2D uSrc;
+uniform vec2 uSrcSize;
+void main() {
+    vec2 cellSize = vec2(16.0, 16.0);
+    vec2 base = floor(gl_FragCoord.xy) * cellSize;
+    float total = 0.0;
+    float count = 0.0;
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            vec2 px = base + vec2(float(x), float(y)) + 0.5;
+            if (px.x < uSrcSize.x && px.y < uSrcSize.y) {
+                vec4 c = texture2D(uSrc, px / uSrcSize);
+                total += dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+                count += 1.0;
+            }
+        }
+    }
+    float avg = total / max(count, 1.0);
+    gl_FragColor = vec4(avg, avg, avg, 1.0);
+}`;
+
     const I18N = {
       en: {
         title: 'Achromatopsia Simulator',
@@ -572,9 +594,6 @@ void main() {
       blurSrcFbos: [],
       blurPingFbos: [],
       glTexture: null,
-      texSourceCanvas: null,
-      texSourceCtx: null,
-      useCanvasWorkaround: false,
       _glLifecycleBound: false,
       caps: null,
       supportsET: false,
@@ -595,8 +614,9 @@ void main() {
       cameraIndex: -1,
       _preferredCameraDeviceId: null,
       strings: I18N.en,
-      meterCanvas: null,
-      meterCtx: null,
+      dsProgram: null,
+      dsUniforms: null,
+      dsChain: [],
       meterFrameCounter: 0,
       METER_EVERY_N: 10,
       AE_TARGET: 0.35,
@@ -639,11 +659,16 @@ void main() {
         const blur = this._buildProgram(vs, BLUR_FRAG_SRC, 'Blur',
           ['uSrc', 'uTexelStep', 'uWeights', 'uOffsets']);
         if (!blur) return false;
+        const ds = this._buildProgram(vs, DS_FRAG_SRC, 'Downsample',
+          ['uSrc', 'uSrcSize']);
+        if (!ds) return false;
 
         this.prepProgram = prep.program;
         this.prepUniforms = prep.uniforms;
         this.blurProgram = blur.program;
         this.blurUniforms = blur.uniforms;
+        this.dsProgram = ds.program;
+        this.dsUniforms = ds.uniforms;
 
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -660,12 +685,11 @@ void main() {
             if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
             this.blurSrcFbos = [];
             this.blurPingFbos = [];
+            this.dsChain = [];
           });
           this.canvas.addEventListener('webglcontextrestored', () => {
             this.initGL();
             if (this.video.readyState >= 2) {
-              this.resetVideoTextureWorkaround();
-              this.detectTexImageVideoSupport();
               this.updateCanvasSize();
             }
             this.processFrame();
@@ -776,29 +800,33 @@ void main() {
         return { tex, fbo, w, h };
       },
 
-      resetVideoTextureWorkaround() {
-        this.useCanvasWorkaround = false;
-        this.texSourceCanvas = null;
-        this.texSourceCtx = null;
-      },
-
-      detectTexImageVideoSupport() {
+      buildDSChain(w, h) {
         const gl = this.gl;
-        try {
-          gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
-          while (gl.getError() !== gl.NO_ERROR) { /* drain stale errors */ }
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
-          if (gl.getError() !== gl.NO_ERROR) {
-            this.useCanvasWorkaround = true;
-          }
-        } catch (e) {
-          this.useCanvasWorkaround = true;
+        if (!gl || !this.dsProgram) return;
+        this.dsChain.forEach(level => {
+          gl.deleteTexture(level.tex);
+          gl.deleteFramebuffer(level.fbo);
+        });
+        this.dsChain = [];
+        let sw = w, sh = h;
+        while (sw > 1 || sh > 1) {
+          const dw = Math.max(1, Math.ceil(sw / 16));
+          const dh = Math.max(1, Math.ceil(sh / 16));
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, dw, dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          const fbo = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+          this.dsChain.push({ tex, fbo, w: dw, h: dh, srcW: sw, srcH: sh });
+          sw = dw;
+          sh = dh;
         }
-        if (this.useCanvasWorkaround) {
-          console.log('Using canvas intermediary for video texture upload');
-          this.texSourceCanvas = document.createElement('canvas');
-          this.texSourceCtx = this.texSourceCanvas.getContext('2d');
-        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       },
 
       updateCanvasSize() {
@@ -808,49 +836,38 @@ void main() {
         this.canvas.width = vw;
         this.canvas.height = vh;
         if (this.gl) this.gl.viewport(0, 0, vw, vh);
-        if (this.useCanvasWorkaround && this.texSourceCanvas) {
-          this.texSourceCanvas.width = vw;
-          this.texSourceCanvas.height = vh;
-        }
         this.buildBlurFbos(vw, vh);
+        this.buildDSChain(vw, vh);
       },
 
       uploadVideoTexture() {
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, this.glTexture);
-        if (this.useCanvasWorkaround) {
-          const w = this.video.videoWidth;
-          const h = this.video.videoHeight;
-          this.texSourceCtx.drawImage(this.video, 0, 0, w, h);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.texSourceCanvas);
-        } else {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
-        }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.video);
       },
 
-      /** Average brightness of the raw camera frame (0..1, photopic
-       *  weights on sRGB values) for the Glare auto-exposure. The
-       *  browser downscales the frame into a tiny 2D canvas and we
-       *  average those few hundred pixels on the CPU. See CONTEXT.md. */
+      /** Average brightness of the raw camera frame (0..1) for the Glare
+       *  auto-exposure, computed on the GPU; see CONTEXT.md "Metering". */
       meterLuminance() {
-        if (!this.meterCtx) {
-          this.meterCanvas = document.createElement('canvas');
-          this.meterCanvas.width = 32;
-          this.meterCanvas.height = 18;
-          this.meterCtx = this.meterCanvas.getContext('2d');
-          if (!this.meterCtx) return -1;
-          this.meterCtx.imageSmoothingQuality = 'high';
+        const gl = this.gl;
+        if (!this.dsProgram || !this.dsChain.length) return -1;
+
+        let srcTex = this.glTexture;
+        for (const level of this.dsChain) {
+          this._drawQuad(this.dsProgram, srcTex, level.fbo, level.w, level.h, () => {
+            gl.uniform2f(this.dsUniforms.uSrcSize, level.srcW, level.srcH);
+          });
+          srcTex = level.tex;
         }
-        const ctx = this.meterCtx, w = this.meterCanvas.width, h = this.meterCanvas.height;
-        try {
-          ctx.drawImage(this.video, 0, 0, w, h);
-          const d = ctx.getImageData(0, 0, w, h).data;
-          let sum = 0;
-          for (let i = 0; i < d.length; i += 4) sum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-          return sum / (w * h * 255);
-        } catch (e) {
-          return -1;
-        }
+
+        const px = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        const vw = this.canvas.width, vh = this.canvas.height;
+        if (vw && vh) gl.viewport(0, 0, vw, vh);
+
+        return px[0] / 255;
       },
 
       processFrame() {
@@ -1029,8 +1046,6 @@ void main() {
 
       async applyStreamMetadataPipeline() {
         this.updateCanvasSize();
-        this.resetVideoTextureWorkaround();
-        this.detectTexImageVideoSupport();
         this.detectCapabilities();
         if (this.etOn && this.supportsET) await this.applyET();
       },
@@ -1499,7 +1514,6 @@ void main() {
           lines.push(`blur off`);
         }
         lines.push(`fps ${this._fpsCurrent.toFixed(1)}`);
-        lines.push(`video upload ${this.useCanvasWorkaround ? 'via 2D canvas (workaround ACTIVE)' : 'direct (workaround not used)'}`);
         if (this.supportsET) {
           const et = this.manualET ? `${this.manualET}\u00b5s` : 'pending';
           const iso = this.supportsISO ? `ISO ${this.getFixedISO()}` : 'ISO n/a';
