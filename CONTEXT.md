@@ -306,7 +306,10 @@ Skia's `Compute1DBlurLinearKernel` builds (`W' = Wi + Wj`,
 
 Weights and offsets are baked in JS each frame from the per-level
 `σ_kernel = σ / 2^L`, where the host picks a **downsample level**
-so that `σ_kernel` stays under `sigmaCap = 3 px`. Underlying
+so that `σ_kernel` stays under `sigmaCap = 3 px`, capped at
+`blurMaxLevel = 3` (1/8 resolution). The slider's strongest setting
+(VA 0.05) on a small phone screen is about σ ≈ 19 internal px, which
+needs level 3, so deeper levels are never allocated. Underlying
 Gaussian weights at unit offsets beyond `radius = ceil(3·σ_kernel)`
 from the centre are zeroed (Skia's `SkBlurEngine::SigmaToRadius`
 rule, capturing ~99.7% of a true Gaussian's mass). If both members
@@ -437,6 +440,10 @@ What it shows, terse one line each:
   blur sigma. Together these explain how aggressively the FBO chain is
   shrinking before the Gaussian, which is the main lever on visible
   upsample-grid artifacts. `blur off` when the toggle is off.
+- `video upload direct` / `via 2D canvas (workaround ACTIVE)` — whether
+  the iOS fallback for uploading video frames to WebGL kicked in (see
+  "Scotopic grayscale conversion"). Used to decide whether that fallback
+  can be removed on current iOS.
 - `fps n.n` — sliding-window FPS measured in `processFrame`. Useful for
   spotting throttling or thermal slowdown during long demos.
 - `glare on/off · ET <µs> · ISO <iso>` — only when the camera supports
@@ -612,16 +619,19 @@ Reading the camera's actual exposure via `getSettings()` is unreliable (see
 "Attempt 2 / Strategy B" above), so the app implements its own auto-exposure
 controller by measuring average frame brightness on the GPU.
 
-**Metering pipeline (GPU-side):** After the main render pass, every 10th frame
-the raw camera texture (before grayscale conversion) is downsampled through a
-chain of framebuffer objects (FBOs). A dedicated GLSL shader averages 16×16
-pixel cells per pass, so a
-1920×1080 frame reaches 1×1 in ~3 passes (`ceil(1920/16) = 120`, then
-`ceil(120/16) = 8`, then `ceil(8/16) = 1`). The final 1×1 pixel is read back
-with `gl.readPixels()` — reading a single pixel keeps the GPU pipeline stall
-negligible (~1–2 ms). Luminance uses photopic weights
-(`0.2126 R + 0.7152 G + 0.0722 B`) since this is metering, not the
-achromatopsia simulation.
+**Metering:** Every 10th frame the raw camera frame (before grayscale) is
+drawn into a 32×18 2D canvas, letting the browser do the downscale
+(`imageSmoothingQuality = 'high'`), and the ~600 pixels are averaged in JS
+with `getImageData`. Luminance uses photopic weights
+(`0.2126 R + 0.7152 G + 0.0722 B`) on the sRGB values since this is
+metering, not the achromatopsia simulation. The canvas is not created with
+`willReadFrequently`, so the downscale stays on the GPU and only the tiny
+result is read back.
+
+An earlier version did this in WebGL: a dedicated shader averaging 16×16
+cells through an FBO chain down to 1×1, then `gl.readPixels()`. It gave
+the same numbers (0.404 vs 0.41 on the same test scene) with about 70 more
+lines of code, so it was replaced.
 
 **Feedback controller:** A proportional controller in log-space compares the
 measured average brightness against a target (0.35, roughly mid-gray in
