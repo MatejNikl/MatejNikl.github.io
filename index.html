@@ -338,6 +338,7 @@ uniform bool uGrayscale;
 uniform int uGrayMode;
 uniform bool uFlipY;
 uniform bool uInputIsLinear;
+uniform float uGain;
 varying highp vec2 vTexCoord;
 
 vec3 srgbToLinear(vec3 c) {
@@ -363,9 +364,13 @@ void main() {
     }
 
     if (uMode == ${PREP_MODE_LINEARISE}) {
-        gl_FragColor = vec4(srgbToLinear(c.rgb), c.a);
+        gl_FragColor = vec4(min(srgbToLinear(c.rgb) * uGain, 1.0), c.a);
         return;
     }
+
+    // Photo glare (iOS): brighten in linear light and clip like an
+    // over-exposed sensor. Linear input already got the gain above.
+    if (!uInputIsLinear && uGain != 1.0) c.rgb = linearToSrgb(min(srgbToLinear(c.rgb) * uGain, 1.0));
 
     // FINISH. Scotopic works on linear light, Plain B&W on sRGB values;
     // convert only when the input isn't already in the right space.
@@ -457,7 +462,7 @@ void main() {
         aboutPillTitle: 'About this simulator',
         aboutClose: 'Close',
         aboutP1: 'Achromatopsia (rod monochromacy) is a rare inherited eye condition affecting roughly 1 in 30,000 people. Affected eyes have no functioning cones \u2014 the retinal cells responsible for color vision and sharp daylight sight \u2014 and rely entirely on rods. The result is total color blindness, reduced visual acuity (typically around 20/200), and strong sensitivity to bright light.',
-        aboutP2: 'This camera-based simulator approximates that experience for sighted viewers. Grayscale removes color the way a rod-only retina would. Blur simulates the reduced acuity \u2014 the Sharpness slider lets you tune how blurry. Glare stops the camera from darkening the picture in bright light, so bright scenes wash out, mimicking how daylight overwhelms eyes without cone-driven adaptation. It is only available where the browser lets the page control the camera\u2019s exposure (currently Chrome on Android).',
+        aboutP2: 'This camera-based simulator approximates that experience for sighted viewers. Grayscale removes color the way a rod-only retina would. Blur simulates the reduced acuity \u2014 the Sharpness slider lets you tune how blurry. Glare stops the camera from darkening the picture in bright light, so bright scenes wash out, mimicking how daylight overwhelms eyes without cone-driven adaptation. On iPhone, where the page cannot control exposure, the app reads the light level from a quick still photo every second or two and brightens the picture to match.',
         aboutP3: 'Built by a parent of a young achromat who is too young to describe how he sees the world. The goal is to give family, teachers, and therapists a usable approximation. One thing the simulator deliberately does not show is a shaking image \u2014 achromats have nystagmus (involuntary eye movements), but they don\u2019t perceive the world as moving, because the visual cortex develops alongside the oscillating retinal image. What nystagmus actually contributes is reduced acuity, which the Blur control already simulates. The simulation is otherwise intentionally simple (it does not yet model reduced contrast sensitivity, for instance) and is best treated as a starting point for conversation, not a clinical tool.',
         aboutLearnMore: 'Learn more',
         aboutLink1Url: 'https://rarediseases.info.nih.gov/diseases/15015/achromatopsia',
@@ -501,7 +506,7 @@ void main() {
         aboutPillTitle: 'O tomto simulátoru',
         aboutClose: 'Zavřít',
         aboutP1: 'Achromatopsie (úplná tyčinková monochromacie) je vzácné dědičné onemocnění oka, které se vyskytuje přibližně u 1 z 30 000 lidí. Postižené oči nemají funkční čípky \u2014 buňky sítnice odpovědné za barevné vidění a ostrý zrak za denního světla \u2014 a spoléhají výhradně na tyčinky. Důsledkem je úplná barvoslepost, snížená zraková ostrost (typicky kolem 20/200) a silná citlivost na jasné světlo.',
-        aboutP2: 'Tento simulátor využívá kameru telefonu a přibližuje tuto zkušenost vidoucím. Stupně šedi odstraňují barvu, podobně jako sítnice spoléhající jen na tyčinky. Rozmazání simuluje sníženou ostrost \u2014 posuvník Ostrost umožňuje ji doladit. Oslnění brání kameře ztmavit obraz při jasném světle, takže jasné scény přesvítí do bíla, podobně jako denní světlo oslňuje oči bez adaptace přes čípky. Je dostupné jen tam, kde prohlížeč dovolí stránce ovládat expozici kamery (zatím Chrome na Androidu).',
+        aboutP2: 'Tento simulátor využívá kameru telefonu a přibližuje tuto zkušenost vidoucím. Stupně šedi odstraňují barvu, podobně jako sítnice spoléhající jen na tyčinky. Rozmazání simuluje sníženou ostrost \u2014 posuvník Ostrost umožňuje ji doladit. Oslnění brání kameře ztmavit obraz při jasném světle, takže jasné scény přesvítí do bíla, podobně jako denní světlo oslňuje oči bez adaptace přes čípky. Na iPhonu, kde stránka expozici ovládat nemůže, aplikace každou sekundu či dvě změří světlo z rychlé fotografie a podle něj obraz zesvětlí.',
         aboutP3: 'Aplikaci vytvořil rodič malého achromata, který je ještě příliš malý na to, aby popsal, jak svět vidí. Cílem je nabídnout rodině, učitelům a terapeutům použitelné přiblížení. Simulátor záměrně neukazuje třesoucí se obraz \u2014 achromati mají nystagmus (mimovolní pohyby očí), ale svět nevnímají jako pohybující se, protože jejich zraková kůra se vyvíjí společně s oscilujícím obrazem na sítnici. Nystagmus se projevuje dalším snížením ostrosti, což již zahrnuje posuvník Ostrost. Simulace je jinak záměrně jednoduchá (zatím například nemodeluje sníženou kontrastní citlivost) a je vhodná spíše jako východisko k rozhovoru, ne jako klinický nástroj.',
         aboutLearnMore: 'Více informací',
         aboutLink1Url: 'https://www.orpha.net/cs/disease/detail/49382',
@@ -516,6 +521,37 @@ void main() {
 
     const LOCALE_STORAGE_KEY = 'achromatopsia-simulator-locale';
     const PREFS_STORAGE_KEY = 'achromatopsia-simulator-prefs';
+
+    /** Read ExposureTime, FNumber and ISO from a JPEG's EXIF block.
+     *  Returns {} when there is none. */
+    function readExif(buf) {
+      const dv = new DataView(buf), out = {};
+      if (dv.byteLength < 4 || dv.getUint16(0) !== 0xFFD8) return out;
+      let p = 2;
+      while (p + 10 <= dv.byteLength) {
+        const marker = dv.getUint16(p);
+        if ((marker & 0xFF00) !== 0xFF00 || marker === 0xFFDA) return out;
+        if (marker === 0xFFE1 && dv.getUint32(p + 4) === 0x45786966) break; // "Exif"
+        p += 2 + dv.getUint16(p + 2);
+      }
+      const base = p + 10;
+      if (base + 8 > dv.byteLength) return out;
+      const le = dv.getUint16(base) === 0x4949;
+      const u16 = o => dv.getUint16(base + o, le), u32 = o => dv.getUint32(base + o, le);
+      const names = { 0x829A: 'ExposureTime', 0x829D: 'FNumber', 0x8827: 'ISO' };
+      const readIfd = (off, depth) => {
+        const n = u16(off);
+        for (let i = 0; i < n; i++) {
+          const e = off + 2 + i * 12, tag = u16(e), type = u16(e + 2);
+          if (tag === 0x8769 && depth === 0) readIfd(u32(e + 8), 1);   // Exif sub-IFD
+          else if (names[tag] && type === 5) { const v = u32(e + 8); out[names[tag]] = u32(v) / u32(v + 4); }
+          else if (names[tag] && type === 3) out[names[tag]] = u16(e + 8);
+          else if (names[tag] && type === 4) out[names[tag]] = u32(e + 8);
+        }
+      };
+      try { readIfd(u32(4), 0); } catch (e) { /* truncated EXIF */ }
+      return out;
+    }
 
     function loadPrefs() {
       try {
@@ -598,6 +634,19 @@ void main() {
       caps: null,
       supportsET: false,
       supportsISO: false,
+      supportsPhotoGlare: false,
+      imageCapture: null,
+      _photoTimer: null,
+      _photoBusy: false,
+      glareGain: 1,
+      glareTargetGain: 1,
+      _lastEV100: null,
+      PHOTO_EVERY_MS: 1500,
+      // Scene EV100 above which the iOS image starts to over-expose.
+      // EV 7 is roughly a 250 lux room; 1000 lux (EV ~8.8) gets ~3.5x
+      // gain. Needs checking in daylight.
+      GLARE_EV_THRESHOLD: 7,
+      GLARE_MAX_GAIN: 64,
       aperture: 1.8,
       grayscaleOn: true,
       grayMode: 'scotopic',
@@ -654,7 +703,7 @@ void main() {
         if (!vs) return false;
 
         const prep = this._buildProgram(vs, PREP_FRAG_SRC, 'Prep',
-          ['uSrc', 'uMode', 'uGrayscale', 'uGrayMode', 'uFlipY', 'uInputIsLinear']);
+          ['uSrc', 'uMode', 'uGrayscale', 'uGrayMode', 'uFlipY', 'uInputIsLinear', 'uGain']);
         if (!prep) return false;
         const blur = this._buildProgram(vs, BLUR_FRAG_SRC, 'Blur',
           ['uSrc', 'uTexelStep', 'uWeights', 'uOffsets']);
@@ -879,6 +928,12 @@ void main() {
         this.renderFrame();
         this._fpsCount++;
 
+        if (this.photoGlareActive() && this.glareGain !== this.glareTargetGain) {
+          // Ease towards the latest photo reading in log space (~0.5 s).
+          const lg = Math.log(this.glareGain), lt = Math.log(this.glareTargetGain);
+          this.glareGain = Math.abs(lt - lg) < 0.01 ? this.glareTargetGain : Math.exp(lg + 0.08 * (lt - lg));
+        }
+
         if (this.etOn && this.supportsET) {
           if (++this.meterFrameCounter >= this.METER_EVERY_N) {
             this.meterFrameCounter = 0;
@@ -968,6 +1023,7 @@ void main() {
           gl.uniform1i(u.uGrayMode, this.grayMode === 'scotopic' ? 0 : 1);
           gl.uniform1i(u.uFlipY, flipY ? 1 : 0);
           gl.uniform1i(u.uInputIsLinear, inputIsLinear ? 1 : 0);
+          gl.uniform1f(u.uGain, this.photoGlareActive() ? this.glareGain : 1);
         });
       },
 
@@ -1082,6 +1138,15 @@ void main() {
           this.supportsET = !!(this.caps.exposureMode?.includes('manual') && this.caps.exposureTime);
           this.supportsISO = !!this.caps.iso;
         }
+        // No manual exposure (iOS Safari): measure scene light from the
+        // EXIF of periodic still photos instead. See CONTEXT.md.
+        this.imageCapture = null;
+        this.supportsPhotoGlare = !this.supportsET && typeof ImageCapture === 'function'
+          && typeof ImageCapture.prototype.takePhoto === 'function';
+        if (this.supportsPhotoGlare) this.imageCapture = new ImageCapture(this.track);
+        this.glareGain = this.glareTargetGain = 1;
+        this._lastEV100 = null;
+        this.schedulePhotoGlare(0);
 
         this.applyETUIState();
 
@@ -1244,8 +1309,49 @@ void main() {
       },
 
       applyETUIState() {
-        this.btnET.classList.toggle('hidden', !this.supportsET);
-        this.setPillState(this.btnET, this.supportsET && this.etOn);
+        const glare = this.supportsET || this.supportsPhotoGlare;
+        this.btnET.classList.toggle('hidden', !glare);
+        this.setPillState(this.btnET, glare && this.etOn);
+      },
+
+      photoGlareActive() {
+        return this.supportsPhotoGlare && this.etOn;
+      },
+
+      schedulePhotoGlare(delay) {
+        clearTimeout(this._photoTimer);
+        this._photoTimer = this.photoGlareActive()
+          ? setTimeout(() => this.samplePhotoGlare(), delay) : null;
+      },
+
+      /** Take a still photo, read exposure from its EXIF and turn the
+       *  scene's EV100 into a brightness gain for the shader. */
+      async samplePhotoGlare() {
+        const ic = this.imageCapture;
+        if (!this.photoGlareActive() || !ic) return;
+        if (!this.frozen && !document.hidden && !this._photoBusy && ic.track.readyState === 'live') {
+          this._photoBusy = true;
+          try {
+            const exif = readExif(await (await ic.takePhoto()).arrayBuffer());
+            if (ic !== this.imageCapture) return;
+            const { ExposureTime: t, FNumber: N, ISO: S } = exif;
+            if (t > 0 && N > 0 && S > 0) {
+              this._lastEV100 = Math.log2(N * N / t) - Math.log2(S / 100);
+              this.glareTargetGain = Math.min(this.GLARE_MAX_GAIN,
+                Math.pow(2, Math.max(0, this._lastEV100 - this.GLARE_EV_THRESHOLD)));
+            } else {
+              console.warn('Photo has no exposure EXIF; photo glare off', exif);
+              this.supportsPhotoGlare = false;
+              this.applyETUIState();
+              return;
+            }
+          } catch (e) {
+            console.warn('takePhoto failed:', e);
+          } finally {
+            this._photoBusy = false;
+          }
+        }
+        this.schedulePhotoGlare(this.PHOTO_EVERY_MS);
       },
 
       async resetExposure() {
@@ -1265,7 +1371,13 @@ void main() {
         this.etOn = !this.etOn;
         if (this.etOn) this.meterFrameCounter = 0;
         this.applyETUIState();
-        await (this.etOn ? this.applyET() : this.resetExposure());
+        if (this.supportsPhotoGlare) {
+          this.glareGain = this.glareTargetGain;
+          this.schedulePhotoGlare(0);
+          if (this.frozen) this.renderFrame();
+        } else {
+          await (this.etOn ? this.applyET() : this.resetExposure());
+        }
         this.persistPrefs();
       },
 
@@ -1521,6 +1633,9 @@ void main() {
           if (this.etOn && this._lastMeasuredLum >= 0) {
             lines.push(`lum ${this._lastMeasuredLum.toFixed(3)} target ${this.AE_TARGET.toFixed(2)}`);
           }
+        } else if (this.supportsPhotoGlare) {
+          const ev = this._lastEV100 === null ? 'pending' : this._lastEV100.toFixed(1);
+          lines.push(`glare ${this.etOn ? 'on' : 'off'} \u00b7 photo EV100 ${ev} \u00b7 gain ${this.glareGain.toFixed(2)}`);
         }
         const cam = this.cameras[this.cameraIndex];
         if (cam) {

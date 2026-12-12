@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>iOS takePhoto EXIF light test</title>
+<style>
+body{font:14px -apple-system,system-ui,sans-serif;margin:0;background:#111;color:#eee}
+video{width:100%;max-height:45vh;background:#000;display:block}
+.bar{display:flex;gap:8px;padding:8px;flex-wrap:wrap}
+button{font-size:16px;padding:10px 14px;border-radius:8px;border:0;background:#3a6;color:#fff}
+button.off{background:#555}
+#big{font-size:22px;padding:4px 8px}
+pre{white-space:pre-wrap;font-size:12px;padding:0 8px;margin:0}
+</style></head><body>
+<video id="v" autoplay playsinline muted></video>
+<div class="bar">
+  <button id="start">Start camera</button>
+  <button id="shot" class="off">Take photo</button>
+  <button id="loop" class="off">Auto every 3 s: off</button>
+</div>
+<div id="big">–</div>
+<pre id="log"></pre>
+<script>
+const $ = id => document.getElementById(id);
+const log = s => { $('log').textContent = s + '\n' + $('log').textContent; };
+let track, ic, timer = null, busy = false;
+
+$('start').onclick = async () => {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    $('v').srcObject = s; track = s.getVideoTracks()[0];
+    log('UA: ' + navigator.userAgent);
+    log('label: ' + track.label);
+    log('getSettings: ' + JSON.stringify(track.getSettings()));
+    log('getCapabilities: ' + JSON.stringify(track.getCapabilities ? track.getCapabilities() : 'n/a'));
+    log('ImageCapture: ' + (typeof ImageCapture) + ' · AmbientLightSensor: ' + (typeof AmbientLightSensor));
+    if (typeof ImageCapture === 'function') {
+      ic = new ImageCapture(track);
+      try { log('getPhotoCapabilities: ' + JSON.stringify(await ic.getPhotoCapabilities())); } catch (e) { log('getPhotoCapabilities error: ' + e); }
+      $('shot').className = ''; $('loop').className = '';
+    }
+    watchFrames();
+  } catch (e) { log('getUserMedia error: ' + e); }
+};
+
+// Detect preview hiccups: longest gap between video frames around each capture.
+let lastFrame = 0, maxGap = 0;
+function watchFrames() {
+  const v = $('v');
+  if (!v.requestVideoFrameCallback) return;
+  const cb = (now) => { if (lastFrame) maxGap = Math.max(maxGap, now - lastFrame); lastFrame = now; v.requestVideoFrameCallback(cb); };
+  v.requestVideoFrameCallback(cb);
+}
+
+async function shoot() {
+  if (!ic || busy) return; busy = true; maxGap = 0;
+  const t0 = performance.now();
+  try {
+    const blob = await ic.takePhoto();
+    const dt = Math.round(performance.now() - t0);
+    const buf = await blob.arrayBuffer();
+    const ex = parseExif(new DataView(buf));
+    const t = ex.ExposureTime, N = ex.FNumber, S = ex.ISO;
+    let line = `${new Date().toLocaleTimeString()} · ${dt} ms · ${Math.round(buf.byteLength/1024)} KB · ${blob.type} · max frame gap ${Math.round(maxGap)} ms`;
+    if (t && N && S) {
+      const ev100 = Math.log2(N*N/t) - Math.log2(S/100);
+      const L = 12.5 * Math.pow(2, ev100) / 100;   // cd/m², K = 12.5 reflected-light constant
+      $('big').textContent = `EV100 ${ev100.toFixed(1)} · ~${L < 10 ? L.toFixed(2) : Math.round(L)} cd/m²`;
+      line += `\n  t=1/${Math.round(1/t)} s  f/${N}  ISO ${S}  Bv ${ex.BrightnessValue?.toFixed?.(2)}  bias ${ex.ExposureBias}  model ${ex.Model}  lens ${ex.LensModel}`;
+    } else {
+      $('big').textContent = 'No exposure EXIF';
+      line += '\n  EXIF: ' + JSON.stringify(ex);
+    }
+    log(line);
+  } catch (e) { log('takePhoto error: ' + e); }
+  busy = false;
+}
+$('shot').onclick = shoot;
+$('loop').onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $('loop').textContent = 'Auto every 3 s: off'; }
+  else { shoot(); timer = setInterval(shoot, 3000); $('loop').textContent = 'Auto every 3 s: ON'; }
+};
+
+// Minimal JPEG EXIF reader: ExposureTime, FNumber, ISO, BrightnessValue, ExposureBias, Model, LensModel.
+function parseExif(dv) {
+  const out = {};
+  if (dv.getUint16(0) !== 0xFFD8) { out.error = 'not JPEG'; return out; }
+  let p = 2;
+  while (p < dv.byteLength - 4) {
+    const marker = dv.getUint16(p), len = dv.getUint16(p + 2);
+    if (marker === 0xFFE1 && dv.getUint32(p + 4) === 0x45786966) { readTiff(dv, p + 10, out); return out; }
+    if ((marker & 0xFF00) !== 0xFF00 || marker === 0xFFDA) break;
+    p += 2 + len;
+  }
+  out.error = 'no EXIF segment'; return out;
+}
+function readTiff(dv, base, out) {
+  const le = dv.getUint16(base) === 0x4949;
+  const u16 = o => dv.getUint16(base + o, le), u32 = o => dv.getUint32(base + o, le), s32 = o => dv.getInt32(base + o, le);
+  const str = (o, n) => { let s = ''; for (let i = 0; i < n; i++) { const c = dv.getUint8(base + o + i); if (!c) break; s += String.fromCharCode(c); } return s; };
+  const names = { 0x0110: 'Model', 0x829A: 'ExposureTime', 0x829D: 'FNumber', 0x8827: 'ISO', 0x9203: 'BrightnessValue', 0x9204: 'ExposureBias', 0xA434: 'LensModel', 0x8769: 'ExifIFD' };
+  const readIfd = off => {
+    const n = u16(off);
+    for (let i = 0; i < n; i++) {
+      const e = off + 2 + i * 12, tag = u16(e), type = u16(e + 2), cnt = u32(e + 4), name = names[tag];
+      if (!name) continue;
+      const vo = (type === 2 && cnt <= 4) || type === 3 ? e + 8 : u32(e + 8);
+      let val;
+      if (type === 2) val = str(vo, cnt);
+      else if (type === 3) val = u16(e + 8);
+      else if (type === 4) val = u32(e + 8);
+      else if (type === 5) val = u32(vo) / u32(vo + 4);
+      else if (type === 10) val = s32(vo) / s32(vo + 4);
+      if (name === 'ExifIFD') readIfd(val); else out[name] = val;
+    }
+  };
+  readIfd(u32(4));
+}
+</script>
+</body></html>
